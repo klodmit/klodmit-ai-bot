@@ -18,6 +18,10 @@ class Config:
     # Поведение
     default_mode: str  # auto | manual
     history_limit: int
+    # Дебаунс: копить сообщения в чате и отвечать один раз
+    debounce_seconds: int
+    # Сколько последних сообщений истории передавать в LLM
+    context_limit: int
 
     @property
     def llm_enabled(self) -> bool:
@@ -45,4 +49,6 @@ class Config:
             llm_timeout=int(os.environ.get("LLM_TIMEOUT", "60")),
             default_mode=os.environ.get("MODE", "auto").lower(),
             history_limit=int(os.environ.get("HISTORY_LIMIT", "30")),
+            debounce_seconds=int(os.environ.get("DEBOUNCE_SECONDS", "8")),
+            context_limit=int(os.environ.get("CONTEXT_LIMIT", "24")),
         )

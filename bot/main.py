@@ -16,6 +16,7 @@ from aiogram.types import BotCommand
 from .config import Config
 from .storage import Storage
 from .brain.llm import LLMBrain
+from .debounce import Debouncer
 from .handlers import business as business_handlers
 from .handlers import owner as owner_handlers
 
@@ -39,6 +40,7 @@ async def main() -> None:
     dp["cfg"] = cfg
     dp["storage"] = storage
     dp["brain"] = brain
+    dp["debouncer"] = Debouncer(cfg.debounce_seconds)
     dp.include_router(business_handlers.router)
     dp.include_router(owner_handlers.router)
 

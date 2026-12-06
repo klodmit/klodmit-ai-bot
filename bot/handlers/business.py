@@ -11,6 +11,7 @@ from aiogram.types import BusinessConnection, Message
 from ..config import Config
 from ..storage import Storage
 from ..brain.llm import LLMBrain, LLMError
+from ..debounce import Debouncer, _Pending
 from ..utils import describe_message, sender_label
 
 log = logging.getLogger("klodmit-bot.business")
@@ -106,7 +107,7 @@ async def on_connection(
 @router.business_message()
 async def on_business_message(
     message: Message, bot: Bot, cfg: Config, storage: Storage, brain: LLMBrain,
-    bot_id: int,
+    bot_id: int, debouncer: Debouncer,
 ) -> None:
     conn_id = message.business_connection_id
     if not conn_id:
@@ -157,8 +158,12 @@ async def on_business_message(
     )
 
     if mode == "auto" and _can_reply(conn):
-        if await _auto_reply(bot, cfg, storage, brain, conn_id, chat.id, text, sender):
-            return
+        # копим в дебаунс-очередь; ответ будет один на весь пучок
+        debouncer.push(
+            conn_id, chat.id, text,
+            flush=lambda p, _s=sender: _flush_auto(bot, cfg, storage, brain, p, _s),
+        )
+        return
 
     note = None
     if mode == "manual":
@@ -196,12 +201,29 @@ async def on_deleted_business_messages(
 
 # ------------------------------------------------------------ internals
 
-async def _auto_reply(
+async def _flush_auto(
     bot: Bot, cfg: Config, storage: Storage, brain: LLMBrain,
-    conn_id: str, chat_id: int, text: str, sender,
-) -> bool:
+    pending: "_Pending", sender,
+) -> None:
+    """Дебаунс отдал пучок сообщений — генерим ОДИН ответ на всё."""
+    conn_id = pending.conn_id
+    chat_id = pending.chat_id
+    new_texts = [t for t in pending.texts if t]
+    if not new_texts:
+        return
+
+    # история (уже включает свежий пучок, который мы записали выше)
     rows = await storage.get_history(conn_id, chat_id, cfg.history_limit)
     history = [{"role": r["role"], "content": r["text"]} for r in rows]
+
+    # отрезаем хвост из истории под свежий пучок, чтобы не дублировать
+    # (последние len(new_texts) user-строк — это они же)
+    trimmed = _trim_burst(history, new_texts)
+
+    bundle_lines = ["НОВЫЕ СООБЩЕНИЯ (отвечаете на них одним ответом сейчас):"]
+    for t in new_texts:
+        bundle_lines.append(f"— {t}")
+    bundle = "\n".join(bundle_lines)
 
     extra = None
     if sender:
@@ -213,17 +235,37 @@ async def _auto_reply(
 
     typing = asyncio.create_task(_typing_loop(bot, conn_id, chat_id))
     try:
-        reply = await brain.reply(history, extra_context=extra)
+        reply = await brain.reply(trimmed, new_bundle=bundle, extra_context=extra)
     except LLMError as e:
         log.warning("LLM-мозг не справился: %s", e)
-        return False
+        reply = None
     finally:
         typing.cancel()
 
+    if reply is None:
+        log.info("Чат %s: NO_REPLY — молчим", chat_id)
+        return
+
     await storage.add_message(conn_id, chat_id, "assistant", reply)
     await bot.send_message(chat_id=chat_id, text=reply, business_connection_id=conn_id)
-    log.info("Авто-ответ отправлен в чат %s (%s символов)", chat_id, len(reply))
-    return True
+    log.info("Авто-ответ в чат %s (%s символов) на пучок из %s сообщ.",
+             chat_id, len(reply), len(new_texts))
+
+
+def _trim_burst(history: list[dict], new_texts: list[str]) -> list[dict]:
+    """Убрать из хвоста истории реплики, которые уже идут в new_bundle."""
+    out = list(history)
+    # сколько хвостовых user-строк совпадает с пучком — отрезаем
+    n = len(new_texts)
+    removed = 0
+    for m in reversed(out):
+        if m["role"] == "user" and removed < n:
+            removed += 1
+            continue
+        break
+    if removed:
+        out = out[:-removed]
+    return out
 
 
 async def _typing_loop(bot: Bot, conn_id: str, chat_id: int) -> None:

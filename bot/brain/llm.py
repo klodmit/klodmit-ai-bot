@@ -1,5 +1,6 @@
 """LLM-мозг: OpenAI-совместимый chat/completions."""
 import logging
+import re
 
 import aiohttp
 
@@ -10,6 +11,38 @@ log = logging.getLogger("klodmit-bot.brain")
 
 class LLMError(Exception):
     pass
+
+
+# Маркеры самокоррекции: модель вывела черновик, потом «переписываю»
+_SELF_CORRECTION = re.compile(
+    r"(хм[,\s]|опечатк|переписываю|поправка|точнее говоря|верн[её]е|isprav)",
+    re.IGNORECASE,
+)
+
+
+def clean_reply(text: str) -> str:
+    """Страховка от самокоррекции и мусора вокруг готового ответа."""
+    t = text.strip()
+
+    # обёртки в кавычки/звёзды/префиксы "Ответ:"
+    t = re.sub(r"^(ответ|answer)\s*[:：]\s*", "", t, flags=re.IGNORECASE)
+    t = t.strip().strip('"').strip()
+
+    # если модель написала черновик + «опечатка, переписываю: X» — берём X
+    m = _SELF_CORRECTION.search(t)
+    if m:
+        # ищем двоеточие после маркера и берём всё после него
+        tail = t[m.end():]
+        colon = tail.find(":")
+        if colon != -1:
+            candidate = tail[colon + 1:].strip()
+            # если после маркера приличная длина — считаем это исправленной версией
+            if len(candidate) > 10:
+                t = candidate
+
+    # схлопываем тройные и более переносов
+    t = re.sub(r"\n{3,}", "\n\n", t)
+    return t.strip()
 
 
 class LLMBrain:
@@ -35,16 +68,26 @@ class LLMBrain:
     async def reply(
         self,
         history: list[dict[str, str]],
+        new_bundle: str | None = None,
         extra_context: str | None = None,
-    ) -> str:
-        """history: [{"role": "user"|"assistant", "content": ...}], старая → новая."""
+    ) -> str | None:
+        """history: [{"role": "user"|"assistant", "content": ...}], старая → новая.
+
+        new_bundle — уже склеенный блок "НОВЫЕ СООБЩЕНИЯ" (пучок, на который
+        отвечаем сейчас). Возвращает текст ответа или None, если модель решила
+        промолчать (NO_REPLY).
+        """
         if not self.enabled:
             raise LLMError("OPENAI_API_KEY не задан")
 
         messages: list[dict[str, str]] = [{"role": "system", "content": self.persona}]
         if extra_context:
             messages.append({"role": "system", "content": extra_context})
+        # история диалога как контекст
         messages.extend(history)
+        # и отдельно — на что отвечаем прямо сейчас
+        if new_bundle:
+            messages.append({"role": "user", "content": new_bundle})
 
         url = f"{self.cfg.openai_base_url}/chat/completions"
         payload = {
@@ -69,13 +112,20 @@ class LLMBrain:
             raise LLMError(f"LLM сеть: {e}") from e
 
         try:
-            content = data["choices"][0]["message"]["content"] or ""
+            msg = data["choices"][0]["message"]
+            content = (msg.get("content") or "").strip()
         except (KeyError, IndexError) as e:
             raise LLMError(f"LLM странный ответ: {str(data)[:500]}") from e
-        content = content.strip()
+
         if not content:
-            raise LLMError("LLM вернул пустой ответ")
-        return content
+            raise LLMError("LLM вернул пустой ответ (мало max_tokens?)")
+
+        # NO_REPLY — модель решила не отвечать
+        head = content.lstrip("*_ \t\"'«").split()[0].upper() if content.split() else ""
+        if content.strip().upper().startswith("NO_REPLY") or head == "NO_REPLY":
+            log.info("LLM решил промолчать (NO_REPLY)")
+            return None
+        return clean_reply(content)
 
 
 DEFAULT_PERSONA = """Ты — цифровой двойник Дмитрия Клочихина, отвечающий в его личных

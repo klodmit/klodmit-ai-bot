@@ -7,3 +7,7 @@ services:
     volumes:
       - ./data:/app/data
       - ./persona.md:/app/persona.md:ro
+    extra_hosts:
+      # api.telegram.org с этого хостера резолвится в мёртвый IPv4;
+      # прибиваем рабочий DC-IP (иначе network timeout)
+      - "api.telegram.org:149.154.167.220"

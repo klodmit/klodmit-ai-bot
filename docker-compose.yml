@@ -4,8 +4,20 @@ services:
     container_name: klodmit-ai-bot
     env_file: .env
     restart: unless-stopped
+    read_only: true                      # rootfs только для чтения
+    tmpfs:
+      - /tmp                             # writable только /tmp
+    user: "1000:1000"                    # не root
+    security_opt:
+      - no-new-privileges:true           # нельзя elevate через setuid
+    cap_drop:
+      - ALL                              # все capabilities
+    cap_add: []                          # боту ничего не надо
+    pids_limit: 256                      # максимум 256 процессов
+    mem_limit: 512m                      # не больше 512MB RAM
+    cpus: 1.0
     volumes:
-      - ./data:/app/data
+      - ./data:/app/data                 # единственное writable-место (БД)
       - ./persona.md:/app/persona.md:ro
     extra_hosts:
       # api.telegram.org с этого хостера резолвится в мёртвый IPv4;

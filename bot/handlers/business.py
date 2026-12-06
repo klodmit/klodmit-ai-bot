@@ -105,7 +105,8 @@ async def on_connection(
 
 @router.business_message()
 async def on_business_message(
-    message: Message, bot: Bot, cfg: Config, storage: Storage, brain: LLMBrain
+    message: Message, bot: Bot, cfg: Config, storage: Storage, brain: LLMBrain,
+    bot_id: int,
 ) -> None:
     conn_id = message.business_connection_id
     if not conn_id:
@@ -127,6 +128,11 @@ async def on_business_message(
     sender = message.from_user
     chat = message.chat
     text = describe_message(message)
+
+    # Чат с самим ботом (owner пишет нам команды, либо это внутренний чат) —
+    # не собеседник, в историю чатов и авто-ответы не берём
+    if chat.id == bot_id:
+        return
 
     # Сообщение самого владельца (с другого устройства) — сохраняем как контекст
     if owner_id and sender and sender.id == owner_id:

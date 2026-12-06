@@ -56,6 +56,7 @@ async def main() -> None:
 
     me = await bot.get_me()
     log.info("Bot @%s (id=%s) запущен", me.username, me.id)
+    dp["bot_id"] = me.id
 
     # Подтягиваем актуальные подключения (могли измениться пока бот лежал)
     await business_handlers.refresh_connections(bot, storage)

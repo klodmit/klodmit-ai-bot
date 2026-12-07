@@ -69,6 +69,18 @@ CREATE TABLE IF NOT EXISTS feedback (
     chat_id INTEGER,
     ts      TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
+
+-- ответы, заблокированные guard'ом: ждут решения владельца
+CREATE TABLE IF NOT EXISTS review (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    conn_id      TEXT NOT NULL,
+    chat_id      INTEGER NOT NULL,
+    text         TEXT NOT NULL,
+    reason       TEXT,
+    owner_msg_id INTEGER,
+    verdict      TEXT,            -- sent | skipped
+    ts           TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
 """
 
 
@@ -314,4 +326,32 @@ class Storage:
             "SELECT kind, COUNT(*) AS n FROM feedback GROUP BY kind"
         )
         return {r["kind"]: int(r["n"]) for r in await cur.fetchall()}
+
+    # --- review (ответы под блокировкой guard'а) ---
+
+    async def add_review(self, conn_id: str, chat_id: int, text: str,
+                         reason: str | None) -> int:
+        cur = await self.db.execute(
+            "INSERT INTO review (conn_id, chat_id, text, reason) VALUES (?, ?, ?, ?)",
+            (conn_id, chat_id, text, reason),
+        )
+        await self.db.commit()
+        return int(cur.lastrowid)
+
+    async def get_review(self, review_id: int) -> aiosqlite.Row | None:
+        cur = await self.db.execute("SELECT * FROM review WHERE id = ?", (review_id,))
+        return await cur.fetchone()
+
+    async def set_review_owner_msg(self, review_id: int, owner_msg_id: int) -> None:
+        await self.db.execute(
+            "UPDATE review SET owner_msg_id = ? WHERE id = ?", (owner_msg_id, review_id)
+        )
+        await self.db.commit()
+
+    async def set_review_verdict(self, review_id: int, verdict: str) -> None:
+        await self.db.execute(
+            "UPDATE review SET verdict = ? WHERE id = ?", (verdict, review_id)
+        )
+        await self.db.commit()
+
 

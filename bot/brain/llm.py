@@ -1,4 +1,5 @@
 """LLM-мозг: OpenAI-совместимый chat/completions."""
+import asyncio
 import logging
 import re
 
@@ -136,8 +137,10 @@ class LLMBrain:
                         body = await resp.text()
                         raise LLMError(f"LLM HTTP {resp.status}: {body[:500]}")
                     data = await resp.json(content_type=None)
-        except aiohttp.ClientError as e:
-            raise LLMError(f"LLM сеть: {e}") from e
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as e:
+            # в aiohttp >= 3.10 таймаут может прилететь как чистый
+            # asyncio.TimeoutError (не ClientError) — ловим оба
+            raise LLMError(f"LLM сеть/таймаут: {e}") from e
 
         try:
             msg = data["choices"][0]["message"]

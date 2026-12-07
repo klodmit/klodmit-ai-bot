@@ -215,6 +215,58 @@ async def on_feedback(cq: CallbackQuery, cfg: Config, storage: Storage) -> None:
             pass
 
 
+@router.callback_query(lambda c: bool(c.data) and c.data.startswith("rv:"))
+async def on_review(cq: CallbackQuery, bot: Bot, cfg: Config, storage: Storage) -> None:
+    """Решение владельца по ответу, заблокированному guard'ом."""
+    if not await is_owner(cq.from_user.id, storage, cfg):
+        await cq.answer()
+        return
+    try:
+        _, action, rv_raw = (cq.data or "").split(":")
+        rv_id = int(rv_raw)
+    except ValueError:
+        await cq.answer()
+        return
+
+    rv = await storage.get_review(rv_id)
+    if rv is None:
+        await cq.answer("Того черновика уже нет")
+        return
+    if rv["verdict"]:
+        await cq.answer("Уже решено")
+        return
+
+    if action == "send":
+        try:
+            await bot.send_message(
+                chat_id=rv["chat_id"], text=rv["text"],
+                business_connection_id=rv["conn_id"],
+            )
+        except Exception as e:  # noqa: BLE001
+            await cq.answer(f"Не отправилось: {str(e)[:120]}")
+            log.warning("rv:send не удался: %s", e)
+            return
+        await storage.add_message(rv["conn_id"], rv["chat_id"], "assistant", rv["text"])
+        await storage.set_review_verdict(rv_id, "sent")
+        note = "📤 Отправлено в чат"
+    elif action == "skip":
+        await storage.set_review_verdict(rv_id, "skipped")
+        note = "🗑 Пропущен, в чат не ушло"
+    else:
+        await cq.answer()
+        return
+
+    await cq.answer(note)
+    if cq.message is not None:
+        try:
+            await cq.message.edit_text(
+                (cq.message.text or "") + f"\n\n<i>{note}</i>",
+                reply_markup=None,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+
 @router.message(Command("learn"))
 async def cmd_learn(message: Message, cfg: Config, storage: Storage) -> None:
     if not await is_owner(message.from_user.id, storage, cfg):

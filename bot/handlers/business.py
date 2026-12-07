@@ -6,11 +6,16 @@ import logging
 
 from aiogram import Bot, Router
 from aiogram.enums import ChatAction
-from aiogram.types import BusinessConnection, Message
+from aiogram.types import (
+    BusinessConnection,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
 
 from ..config import Config
 from ..storage import Storage
-from ..brain.llm import LLMBrain, LLMError
+from ..brain.llm import LLMBrain, LLMError, feedback_addendum
 from ..debounce import Debouncer, _Pending
 from ..utils import describe_message, sender_label
 
@@ -233,6 +238,13 @@ async def _flush_auto(
             + f", Telegram id {sender.id}. Отвечай ему от имени Дмитрия."
         )
 
+    # самооценка персоны: последние одобренные/отклонённые владельцем ответы
+    good = [r["text"] for r in await storage.get_feedback("ok", 6)]
+    bad = [r["text"] for r in await storage.get_feedback("no", 4)]
+    fb = feedback_addendum(good, bad)
+    if fb:
+        extra = f"{extra}\n\n{fb}" if extra else fb
+
     typing = asyncio.create_task(_typing_loop(bot, conn_id, chat_id))
     try:
         reply = await brain.reply(trimmed, new_bundle=bundle, extra_context=extra)
@@ -250,6 +262,46 @@ async def _flush_auto(
     await bot.send_message(chat_id=chat_id, text=reply, business_connection_id=conn_id)
     log.info("Авто-ответ в чат %s (%s символов) на пучок из %s сообщ.",
              chat_id, len(reply), len(new_texts))
+
+    # копия каждому авто-ответу владельцу — с кнопками оценки (самообучение)
+    await _notify_owner_of_reply(bot, storage, conn_id, chat_id, new_texts, reply)
+
+
+async def _notify_owner_of_reply(
+    bot: Bot, storage: Storage, conn_id: str, chat_id: int,
+    new_texts: list[str], reply: str,
+) -> None:
+    """Отправляет владельцу копию авто-ответа + контекст и кнопки:
+    ✅ норм / ❌ нет / ✏️ вариант. Оценки уходят в feedback → промпт персоны.
+    """
+    conn = await storage.get_connection(conn_id)
+    if conn is None:
+        return
+    ob_id = await storage.add_outbox(conn_id, chat_id, reply)
+
+    inc = "\n".join(f"— {t}" for t in new_texts if t)
+    if len(inc) > 900:
+        inc = "…" + inc[-900:]
+    rep = reply if len(reply) <= 1200 else reply[:1200] + "…"
+
+    kb = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="✅ норм", callback_data=f"fb:ok:{ob_id}"),
+        InlineKeyboardButton(text="❌ нет", callback_data=f"fb:no:{ob_id}"),
+        InlineKeyboardButton(text="✏️ вариант", callback_data=f"fb:var:{ob_id}"),
+    ]])
+    text = (
+        f"📤 <b>Авто-ответ в чат</b> <code>{chat_id}</code>\n\n"
+        f"<b>Собеседник писал:</b>\n{html.escape(inc) or '—'}\n\n"
+        f"<b>Ответ ушёл:</b>\n{html.escape(rep)}\n\n"
+        f"<i>«норм» — в примеры персоны; «нет» — анти-пример; "
+        f"«вариант» — пришли свой текст следующим сообщением.</i>"
+    )
+    try:
+        m = await bot.send_message(conn["user_chat_id"], text, reply_markup=kb)
+        await storage.set_outbox_owner_msg(ob_id, m.message_id)
+    except Exception as e:  # noqa: BLE001
+        log.warning("Копия ответа владельцу не отправилась: %s", e)
+
 
 
 def _trim_burst(history: list[dict], new_texts: list[str]) -> list[dict]:

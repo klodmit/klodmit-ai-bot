@@ -43,7 +43,7 @@ class Config:
             owner_id=owner_id,
             openai_api_key=os.environ.get("OPENAI_API_KEY") or None,
             openai_base_url=os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/"),
-            openai_model=os.environ.get("OPENAI_MODEL", "qwen4-35b-a3b-uncensored"),
+            openai_model=os.environ.get("OPENAI_MODEL", "qwen4-35b-a3b-ud-q4_k_xl"),
             llm_temperature=float(os.environ.get("LLM_TEMPERATURE", "0.7")),
             llm_max_tokens=int(os.environ.get("LLM_MAX_TOKENS", "2000")),
             llm_timeout=int(os.environ.get("LLM_TIMEOUT", "60")),

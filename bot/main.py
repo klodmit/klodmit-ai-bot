@@ -53,6 +53,7 @@ async def main() -> None:
             BotCommand(command="resume", description="Возобновить чат"),
             BotCommand(command="mode", description="Режим: auto / manual"),
             BotCommand(command="forget", description="Очистить историю чата"),
+            BotCommand(command="learn", description="Статистика самообучения персоны"),
         ]
     )
 

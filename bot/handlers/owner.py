@@ -4,7 +4,7 @@ import logging
 
 from aiogram import Bot, Router
 from aiogram.filters import Command, CommandObject
-from aiogram.types import Message
+from aiogram.types import CallbackQuery, Message
 
 from ..config import Config
 from ..storage import Storage
@@ -60,9 +60,12 @@ async def cmd_start(message: Message, cfg: Config, storage: Storage) -> None:
         "/pause &lt;chat_id&gt; — пауза для чата\n"
         "/resume &lt;chat_id&gt; — возобновить\n"
         "/mode auto|manual — глобальный режим\n"
-        "/forget [chat_id] — очистить историю\n\n"
+        "/forget [chat_id] — очистить историю\n"
+        "/learn — статистика самообучения персоны\n\n"
         "В ручном режиме: <b>ответь на форвард</b> — сообщение уйдёт "
-        "собеседнику от имени Дмитрия."
+        "собеседнику от имени Дмитрия.\n\n"
+        "После каждого авто-ответа тебе приходит его копия с кнопками "
+        "«норм / нет / вариант» — оценки настраивают модель под твой стиль."
     )
 
 
@@ -162,22 +165,123 @@ async def cmd_forget(message: Message, command: CommandObject,
     await message.answer(f"🧹 История чата <code>{chat_id}</code> очищена.")
 
 
-# --------------------------------------------------- ручной режим (форварды)
+# --------------------------------------------------- фидбек (самообучение)
 
-@router.message(lambda m: m.reply_to_message is not None
+@router.callback_query(lambda c: bool(c.data) and c.data.startswith("fb:"))
+async def on_feedback(cq: CallbackQuery, cfg: Config, storage: Storage) -> None:
+    """Кнопки под копией авто-ответа: ✅ норм / ❌ нет / ✏️ вариант."""
+    if not await is_owner(cq.from_user.id, storage, cfg):
+        await cq.answer()
+        return
+    try:
+        _, action, ob_raw = (cq.data or "").split(":")
+        ob_id = int(ob_raw)
+    except ValueError:
+        await cq.answer()
+        return
+
+    ob = await storage.get_outbox(ob_id)
+    if ob is None:
+        await cq.answer("Того ответа уже нет в архиве")
+        return
+    if ob["verdict"] in ("ok", "no", "variant"):
+        await cq.answer("Уже оценено")
+        return
+
+    if action == "ok":
+        await storage.set_outbox_verdict(ob_id, "ok")
+        await storage.add_feedback("ok", ob["text"], ob["chat_id"])
+        note = "✅ Записал в примеры персоны"
+    elif action == "no":
+        await storage.set_outbox_verdict(ob_id, "no")
+        await storage.add_feedback("no", ob["text"], ob["chat_id"])
+        note = "❌ Записал как анти-пример"
+    elif action == "var":
+        await storage.set_outbox_verdict(ob_id, "var_pending")
+        await storage.set_setting("pending_var", str(ob_id))
+        note = "✏️ Присылай свой вариант следующим сообщением"
+    else:
+        await cq.answer()
+        return
+
+    await cq.answer(note)
+    if cq.message is not None:
+        try:
+            await cq.message.edit_text(
+                (cq.message.text or "") + f"\n\n<i>{note}</i>",
+                reply_markup=None,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+
+@router.message(Command("learn"))
+async def cmd_learn(message: Message, cfg: Config, storage: Storage) -> None:
+    if not await is_owner(message.from_user.id, storage, cfg):
+        return
+    counts = await storage.feedback_counts()
+    good = counts.get("ok", 0)
+    bad = counts.get("no", 0)
+    await message.answer(
+        "🧠 <b>Самообучение персоны</b>\n"
+        f"• Одобрено (примеры стиля): <b>{good}</b>\n"
+        f"• Отклонено (анти-примеры): <b>{bad}</b>\n\n"
+        "Свежие примеры подмешиваются в промпт модели при каждой генерации "
+        "авто-ответа."
+    )
+
+
+# --------------------------------------- текст владельца: вариант / форварды
+
+async def _consume_variant(storage: Storage, ob_id: int, text: str) -> bool:
+    ob = await storage.get_outbox(ob_id)
+    if ob is None:
+        return False
+    await storage.set_outbox_verdict(ob["id"], "variant")
+    await storage.add_feedback("ok", text, ob["chat_id"])
+    await storage.add_feedback("no", ob["text"], ob["chat_id"])
+    return True
+
+
+@router.message(lambda m: bool((m.text or "").strip())
                 and not (m.text or "").startswith("/"))
-async def owner_reply_to_forward(
+async def owner_text(
     message: Message, bot: Bot, cfg: Config, storage: Storage
 ) -> None:
-    """Владелец ответил на форвард → отправляем текст собеседнику от имени Дмитрия."""
+    """Текст от владельца: 1) ожидаемый вариант, 2) ответ на копию
+    авто-ответа (= вариант), 3) ответ на форвард (ручной режим)."""
     if not message.from_user:
         return
     if not await is_owner(message.from_user.id, storage, cfg):
         return
     text = (message.text or "").strip()
-    if not text:
+
+    # 1) ждём вариант после кнопки ✏️
+    pend = await storage.get_setting("pending_var")
+    if pend:
+        await storage.set_setting("pending_var", "")
+        if pend.isdigit() and await _consume_variant(storage, int(pend), text):
+            await message.answer(
+                "✅ Вариант записан: твой — в примеры персоны, "
+                "исходный ответ бота — в анти-примеры."
+            )
+        else:
+            await message.answer("Не нашёл тот ответ — вариант пропущен.")
         return
 
+    if message.reply_to_message is None:
+        return
+
+    # 2) ответ на копию авто-ответа = вариант от владельца
+    ob = await storage.get_outbox_by_owner_msg(message.reply_to_message.message_id)
+    if ob is not None:
+        await _consume_variant(storage, ob["id"], text)
+        await message.answer(
+            "✅ Твой вариант — в примеры персоны, ответ бота — в анти-примеры."
+        )
+        return
+
+    # 3) ответ на форвард (ручной режим)
     conn_id = None
     chat_id = None
     for conn in await storage.all_connections():
@@ -194,4 +298,6 @@ async def owner_reply_to_forward(
 
     await bot.send_message(chat_id=chat_id, text=text, business_connection_id=conn_id)
     await storage.add_message(conn_id, chat_id, "assistant", text)
+    # ручной ответ владельца — всегда удачный пример, учим без вопросов
+    await storage.add_feedback("ok", text, chat_id)
     await message.answer(f"✅ Отправлено в чат <code>{chat_id}</code> от имени Дмитрия.")

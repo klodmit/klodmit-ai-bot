@@ -45,6 +45,34 @@ def clean_reply(text: str) -> str:
     return t.strip()
 
 
+def feedback_addendum(good: list[str], bad: list[str]) -> str | None:
+    """Few-shot-блок из оценок владельца — «дообучение» персоны без fine-tune.
+
+    Одобренные ответы уходят в промпт как образцы стиля,
+    отклонённые — как анти-примеры.
+    """
+    parts: list[str] = []
+    good_lines = [g.strip() for g in good if g.strip()]
+    bad_lines = [b.strip() for b in bad if b.strip()]
+    if good_lines:
+        parts.append(
+            "Примеры твоих удачных ответов (ориентируйся на стиль, тон и длину):\n"
+            + "\n".join(f"«{g}»" for g in good_lines)
+        )
+    if bad_lines:
+        parts.append(
+            "Этих формулировок ИЗБЕГАЙ — владельцу они не понравились:\n"
+            + "\n".join(f"«{b}»" for b in bad_lines)
+        )
+    if not parts:
+        return None
+    parts.append(
+        "Примеры — только образец стиля и тона. Не переноси их содержание "
+        "в другие диалоги."
+    )
+    return "\n\n".join(parts)
+
+
 class LLMBrain:
     def __init__(self, cfg: Config) -> None:
         self.cfg = cfg

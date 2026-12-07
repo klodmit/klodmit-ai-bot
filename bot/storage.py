@@ -49,6 +49,26 @@ CREATE TABLE IF NOT EXISTS forwards (
     ts          TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (conn_id, msg_id)
 );
+
+-- копии авто-ответов, отправленные владельцу на оценку (самообучение персоны)
+CREATE TABLE IF NOT EXISTS outbox (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    conn_id      TEXT NOT NULL,
+    chat_id      INTEGER NOT NULL,
+    text         TEXT NOT NULL,
+    owner_msg_id INTEGER,
+    verdict      TEXT,            -- ok | no | var_pending | variant
+    ts           TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+-- примеры для дообучения персоны: ok = нравилось, no = не нравилось
+CREATE TABLE IF NOT EXISTS feedback (
+    id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind    TEXT NOT NULL,
+    text    TEXT NOT NULL,
+    chat_id INTEGER,
+    ts      TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
 """
 
 
@@ -240,3 +260,58 @@ class Storage:
             "SELECT * FROM forwards WHERE conn_id = ? AND msg_id = ?", (conn_id, msg_id)
         )
         return await cur.fetchone()
+
+    # --- outbox (копии авто-ответов владельцу для фидбека) ---
+
+    async def add_outbox(self, conn_id: str, chat_id: int, text: str) -> int:
+        cur = await self.db.execute(
+            "INSERT INTO outbox (conn_id, chat_id, text) VALUES (?, ?, ?)",
+            (conn_id, chat_id, text),
+        )
+        await self.db.commit()
+        return int(cur.lastrowid)
+
+    async def get_outbox(self, outbox_id: int) -> aiosqlite.Row | None:
+        cur = await self.db.execute("SELECT * FROM outbox WHERE id = ?", (outbox_id,))
+        return await cur.fetchone()
+
+    async def get_outbox_by_owner_msg(self, owner_msg_id: int) -> aiosqlite.Row | None:
+        cur = await self.db.execute(
+            "SELECT * FROM outbox WHERE owner_msg_id = ?", (owner_msg_id,)
+        )
+        return await cur.fetchone()
+
+    async def set_outbox_owner_msg(self, outbox_id: int, owner_msg_id: int) -> None:
+        await self.db.execute(
+            "UPDATE outbox SET owner_msg_id = ? WHERE id = ?", (owner_msg_id, outbox_id)
+        )
+        await self.db.commit()
+
+    async def set_outbox_verdict(self, outbox_id: int, verdict: str) -> None:
+        await self.db.execute(
+            "UPDATE outbox SET verdict = ? WHERE id = ?", (verdict, outbox_id)
+        )
+        await self.db.commit()
+
+    # --- feedback (примеры для дообучения персоны) ---
+
+    async def add_feedback(self, kind: str, text: str, chat_id: int | None = None) -> None:
+        await self.db.execute(
+            "INSERT INTO feedback (kind, text, chat_id) VALUES (?, ?, ?)",
+            (kind, text, chat_id),
+        )
+        await self.db.commit()
+
+    async def get_feedback(self, kind: str, limit: int) -> list[aiosqlite.Row]:
+        cur = await self.db.execute(
+            "SELECT text FROM feedback WHERE kind = ? ORDER BY id DESC LIMIT ?",
+            (kind, limit),
+        )
+        return list(await cur.fetchall())
+
+    async def feedback_counts(self) -> dict[str, int]:
+        cur = await self.db.execute(
+            "SELECT kind, COUNT(*) AS n FROM feedback GROUP BY kind"
+        )
+        return {r["kind"]: int(r["n"]) for r in await cur.fetchall()}
+
